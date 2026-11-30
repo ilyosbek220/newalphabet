@@ -307,6 +307,15 @@ class DB:
     def mark_blocked(self, uid: int) -> None:
         self._run(lambda c: self._exec(c, "UPDATE users SET blocked=1 WHERE id=?", (uid,)))
 
+    def mark_active(self, uid: int) -> None:
+        self._run(lambda c: self._exec(c, "UPDATE users SET blocked=0 WHERE id=?", (uid,)))
+
+    def candidate_user_ids(self) -> list[int]:
+        """Tekshirish kerak bo'lgan barcha foydalanuvchilar (bloklanganlar bundan mustasno)."""
+        return self._run(
+            lambda c: [int(r["id"]) for r in self._exec(c, "SELECT id FROM users WHERE banned=0 ORDER BY id").fetchall()]
+        )
+
     def broadcast_ids(self) -> list[int]:
         return self._run(
             lambda c: [int(r["id"]) for r in self._exec(c, "SELECT id FROM users WHERE banned=0 AND blocked=0 ORDER BY id").fetchall()]
@@ -439,10 +448,13 @@ class DB:
                 (today,),
             ).fetchone()
             return {
-                "users": q("SELECT COUNT(*) AS v FROM users"),
-                "premium": q("SELECT COUNT(*) AS v FROM users WHERE premium_until>?", now),
+                "users": q("SELECT COUNT(*) AS v FROM users WHERE banned=0 AND blocked=0"),
+                "real_users": q("SELECT COUNT(*) AS v FROM users WHERE banned=0 AND blocked=0"),
+                "blocked": q("SELECT COUNT(*) AS v FROM users WHERE blocked=1"),
+                "total_users": q("SELECT COUNT(*) AS v FROM users"),
+                "premium": q("SELECT COUNT(*) AS v FROM users WHERE premium_until>? AND banned=0 AND blocked=0", now),
                 "banned": q("SELECT COUNT(*) AS v FROM users WHERE banned=1"),
-                "referred": q("SELECT COUNT(*) AS v FROM users WHERE referred_by>0"),
+                "referred": q("SELECT COUNT(*) AS v FROM users WHERE referred_by>0 AND banned=0 AND blocked=0"),
                 "files_today": int(u_row["f"]),
                 "chars_today": int(u_row["c"]),
                 "pending": q("SELECT COUNT(*) AS v FROM payments WHERE status='pending'"),
