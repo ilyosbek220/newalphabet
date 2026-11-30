@@ -7,7 +7,7 @@ import logging
 import time
 
 from aiogram import Bot, F, Router
-from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -52,14 +52,15 @@ BACK = kb([B(text="🔙 Admin panel", callback_data="adm:home")])
 async def open_home(ev, state: FSMContext) -> None:
     await state.clear()
     s = db.stats()
-    text = (f"🛠 Admin panel\n\n👥 Foydalanuvchilar: {s['users']}   💎 Premium: {s['premium']}\n"
+    text = (f"🛠 Admin panel\n\n👥 Foydalanuvchilar: {s['users']} (real faol)   💎 Premium: {s['premium']}\n"
+            f"📴 Botni to'xtatganlar: {s['blocked']} ta\n"
             f"💳 Kutilayotgan to'lovlar: {s['pending']}")
     markup = kb(
         [B(text="📊 Statistika", callback_data="adm:stats"),
          B(text=f"💳 To'lovlar ({s['pending']})", callback_data="adm:pay")],
         [B(text="👥 Foydalanuvchi", callback_data="adm:users"), B(text="📢 Xabar tarqatish", callback_data="adm:bc")],
         [B(text="📝 Istisno so'zlar", callback_data="adm:words"), B(text="⚙️ Sozlamalar", callback_data="adm:set")],
-        [B(text="🚫 Bloklanganlar", callback_data="adm:banned")],
+        [B(text="🚫 Bloklanganlar", callback_data="adm:banned"), B(text="🔄 Real tekshirish", callback_data="adm:sync")],
         [B(text="🏠 Foydalanuvchi menyusi", callback_data="u:home")],
     )
     await show(ev, text, markup)
@@ -84,22 +85,108 @@ async def cb_cancel(cb: CallbackQuery, state: FSMContext):
 def stats_text() -> str:
     s = db.stats()
     baza = "PostgreSQL (doimiy)" if db.is_postgres else "SQLite (lokal)"
-    return ("📊 Statistika\n\n"
-            f"👥 Foydalanuvchilar: {s['users']} (🤝 referal: {s['referred']})\n💎 Faol premium: {s['premium']}\n🚫 Bloklangan: {s['banned']}\n"
+    return ("📊 Statistika va Hisobot\n\n"
+            f"👥 Foydalanuvchilar (real faol): {s['users']} ta\n"
+            f"📴 Botni to'xtatganlar: {s['blocked']} ta\n"
+            f"💎 Faol premium: {s['premium']}\n"
+            f"🚫 Bloklangan: {s['banned']}\n"
+            f"🤝 Referal orqali: {s['referred']}\n\n"
             f"📁 Bugun: {s['files_today']} fayl, {s['chars_today']} belgi\n"
             f"💳 Kutilayotgan to'lovlar: {s['pending']}\n"
             f"💰 Daromad: 30 kunda {money(s['income_30d'])} so'm, jami {money(s['income_total'])} so'm\n"
             f"🗄 Baza: {baza}")
 
 
+def stats_kb():
+    return kb(
+        [B(text="🔄 Jonli tekshirish (Botni to'xtatganlarni tozalash)", callback_data="adm:sync")],
+        [B(text="🔙 Admin panel", callback_data="adm:home")],
+    )
+
+
 @router.message(Command("stats"))
 async def cmd_stats(m: Message):
-    await m.answer(stats_text(), reply_markup=BACK)
+    await m.answer(stats_text(), reply_markup=stats_kb())
 
 
 @router.callback_query(F.data == "adm:stats")
 async def cb_stats(cb: CallbackQuery):
-    await show(cb, stats_text(), BACK)
+    await show(cb, stats_text(), stats_kb())
+
+
+async def check_and_sync_users(bot: Bot) -> dict:
+    """Telegram orqali botni to'xtatganlarni aniqlab, bazada blocked=1 deb belgilaydi."""
+    ids = db.candidate_user_ids()
+    active = 0
+    new_blocked = 0
+
+    for uid in ids:
+        for attempt in (1, 2):
+            try:
+                await bot.send_chat_action(chat_id=uid, action="typing")
+                db.mark_active(uid)
+                active += 1
+            except TelegramForbiddenError:
+                db.mark_blocked(uid)
+                new_blocked += 1
+            except TelegramBadRequest as e:
+                err = str(e).lower()
+                if any(x in err for x in ("chat not found", "user not found", "deactivated", "blocked")):
+                    db.mark_blocked(uid)
+                    new_blocked += 1
+                else:
+                    active += 1
+            except TelegramRetryAfter as e:
+                if attempt == 1:
+                    await asyncio.sleep(e.retry_after)
+                    continue
+                db.mark_blocked(uid)
+                new_blocked += 1
+            except Exception:
+                active += 1
+            break
+        await asyncio.sleep(0.04)
+
+    s = db.stats()
+    return {
+        "active": s["users"],
+        "new_blocked": new_blocked,
+        "total_blocked": s["blocked"],
+        "total_all": s["total_users"],
+    }
+
+
+@router.message(Command("sync"))
+async def cmd_sync(m: Message, bot: Bot):
+    msg = await m.answer("⏳ **Jonli tekshiruv ketmoqda...**\nTelegram orqali botni to'xtatgan foydalanuvchilar aniqlanmoqda. Kuting...")
+    res = await check_and_sync_users(bot)
+    text = (f"✅ **Jonli tekshiruv yakunlandi!**\n\n"
+            f"👥 Real faol foydalanuvchilar: **{res['active']}** ta\n"
+            f"📴 Yangi aniqlangan to'xtatganlar: **{res['new_blocked']}** ta\n"
+            f"📴 Jami botni to'xtatganlar: **{res['total_blocked']}** ta\n\n"
+            f"Endi xabar tarqatganda (broadcast) faqat shu {res['active']} ta real foydalanuvchiga yuboriladi!")
+    markup = kb(
+        [B(text="📊 Statistika", callback_data="adm:stats")],
+        [B(text="🔙 Admin panel", callback_data="adm:home")],
+    )
+    await msg.edit_text(text, reply_markup=markup)
+
+
+@router.callback_query(F.data == "adm:sync")
+async def cb_sync(cb: CallbackQuery, bot: Bot):
+    await cb.answer("🔍 Tekshiruv boshlandi...", show_alert=False)
+    await edit_any(cb, "⏳ **Jonli tekshiruv ketmoqda...**\n\nTelegram orqali botni to'xtatgan foydalanuvchilar aniqlanmoqda. Bu bir necha soniya vaqt oladi, kuting...")
+    res = await check_and_sync_users(bot)
+    text = (f"✅ **Jonli tekshiruv yakunlandi!**\n\n"
+            f"👥 Real faol foydalanuvchilar: **{res['active']}** ta\n"
+            f"📴 Yangi aniqlangan to'xtatganlar: **{res['new_blocked']}** ta\n"
+            f"📴 Jami botni to'xtatganlar: **{res['total_blocked']}** ta\n\n"
+            f"Endi xabar tarqatganda (broadcast) faqat shu {res['active']} ta real foydalanuvchiga yuboriladi!")
+    markup = kb(
+        [B(text="📊 Statistika", callback_data="adm:stats")],
+        [B(text="🔙 Admin panel", callback_data="adm:home")],
+    )
+    await edit_any(cb, text, markup)
 
 
 # ---------------------------------------------------------------------- to'lovlar
@@ -312,7 +399,7 @@ async def got_bc(m: Message, state: FSMContext, bot: Bot):
     await state.update_data(chat_id=m.chat.id, message_id=m.message_id)
     n = len(db.broadcast_ids())
     await m.answer("👆 Xabar shunday ko'rinadi.", reply_to_message_id=m.message_id)
-    await m.answer(f"📢 Xabar {n} ta foydalanuvchiga yuboriladi. Tasdiqlaysizmi?",
+    await m.answer(f"📢 Xabar {n} ta real faol foydalanuvchiga yuboriladi. Tasdiqlaysizmi?",
                    reply_markup=kb([B(text="✅ Yuborish", callback_data="adm:bc:go"),
                                     B(text="❌ Bekor qilish", callback_data="adm:cancel")]))
 
